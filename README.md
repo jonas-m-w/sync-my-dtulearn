@@ -42,7 +42,7 @@ An open-source desktop utility for students at the Technical University of Denma
 
 Data protection and account safety are core design priorities of this application:
 
-- **Zero Data Leaves Your Machine**: No analytics, telemetry, crash reporting, or external servers are contacted. The only host the application ever communicates with is **`https://learn.inside.dtu.dk`**.
+- **No Analytics or Telemetry**: The desktop app sends no analytics, telemetry, or crash reports. It communicates with **`https://learn.inside.dtu.dk`** for course access; the optional installer contacts GitHub only to download published releases.
 - **No Password Access**: Your username and password are entered directly into DTU’s official login page inside the sandboxed WebView2 engine. The application itself never sees, reads, or records your password.
 - **Windows DPAPI Encryption**: Captured session tokens (`d2lSessionVal`) are encrypted using the native Windows Data Protection API (`CryptProtectData`). The session file (`~/.dtu_sync_session.bin`) is cryptographically tied to your specific Windows user login context. Other local users or processes cannot decrypt the tokens.
 - **Path Traversal Sandboxing**: Every directory name and file path is sanitized and verified using strict canonical prefix boundary checks (`safe_join`). Files are strictly prevented from writing outside your designated download directory.
@@ -116,7 +116,7 @@ For developers or users who prefer running the Python scripts directly:
    ```
 4. Launch the application:
    ```bash
-   python src/sync_dtu_gui.py
+   python src/sync-dtu_gui.py
    ```
 
 ---
@@ -132,6 +132,6 @@ Anyone is free to inspect, fork, and adapt the software, with the condition that
 ## Acknowledgments & Credits
 
 - **Inspiration**: The concept is inspired by **[Sync-my-L2P](https://github.com/RobertKrajewski/Sync-my-L2P)**, originally developed by Robert Krajewski and fellow student contributors for RWTH Aachen University.
-- **Development**: Vibe-coded and iteratively architected with the assistance of **Gemini 3.8 Flash (Thinking)**, and verified, reviewed, and tested against real DTU Learn course contents by the author.
+- **Development**: Iteratively architected with the assistance of **LLMs** accessed through GitHub-Copilot CLI, and verified, reviewed, and tested against real DTU Learn course contents by the author.
 
 Feedback, bug reports, and contributions are welcome! Please open an issue on GitHub or email **[s263327@dtu.dk](mailto:s263327@dtu.dk)**.

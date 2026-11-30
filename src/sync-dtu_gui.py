@@ -50,6 +50,7 @@ import queue
 import re
 import subprocess
 import threading
+import tempfile
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -61,6 +62,7 @@ BASE_URL = "https://learn.inside.dtu.dk"
 
 # Standard Valence API endpoints for DTU Inside Brightspace
 API_VERSIONS = {"lp": "1.45", "le": "1.47"}
+ENROLLMENTS_URL = f"{BASE_URL}/d2l/api/lp/{API_VERSIONS['lp']}/enrollments/myenrollments/?orgUnitTypeId=3"
 
 CONFIG_FILE = os.path.expanduser("~/.dtu_sync_config.json")
 ENCRYPTED_SESSION_FILE = os.path.expanduser("~/.dtu_sync_session.bin")
@@ -161,6 +163,28 @@ def safe_join(base_dir: str, *paths: str) -> str:
     return target
 
 
+def write_json_atomic(path, data):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(
+        dir=directory,
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+        raise
+
+
 # ----------------- Configuration & Session Management -----------------
 def load_config():
     defaults = {"target_dir": DEFAULT_TARGET_DIR, "excluded_courses": []}
@@ -181,7 +205,7 @@ def save_config(cfg):
         pass
 
 
-def get_authenticated_session():
+def create_authenticated_session():
     cookies = load_session_cookies()
     if not cookies:
         return None, "No active session found. Please click 'Log In to DTU Learn' first."
@@ -192,12 +216,14 @@ def get_authenticated_session():
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "application/json, text/plain, */*",
     })
+    return session, None
 
-    enroll_url = f"{BASE_URL}/d2l/api/lp/{API_VERSIONS['lp']}/enrollments/myenrollments/?orgUnitTypeId=3"
+
+def get_enrolled_courses(session, timeout):
     try:
-        resp = session.get(enroll_url, timeout=6)
+        resp = session.get(ENROLLMENTS_URL, timeout=timeout)
         if resp.status_code == 200:
-            return session, None
+            return resp.json().get("Items", []), None
 
         if resp.status_code in (401, 403):
             return None, "Session expired. Please click 'Log In to DTU Learn' to re-authenticate."
@@ -205,14 +231,25 @@ def get_authenticated_session():
     except requests.exceptions.Timeout:
         return None, "Connection timed out. Please check your internet connection and retry."
     except Exception as e:
-        return None, f"Network error during authentication: {e}"
+        return None, f"Network error while retrieving enrolled courses: {e}"
+
+
+def get_authenticated_session():
+    session, err = create_authenticated_session()
+    if not session:
+        return None, err
+
+    _, err = get_enrolled_courses(session, timeout=6)
+    if err:
+        return None, err
+    return session, None
 
 
 # --- Independent WebView2 Login Popup (PyInstaller Subprocess-Safe) ---
 def run_login_popup():
     """Runs when the executable or script is launched with --login."""
     window = webview.create_window(
-        title="Sync-My-DTULearn v1.1.2 - Sign In",
+        title="Sync-My-DTULearn v1.1.3 - Sign In",
         url="https://learn.inside.dtu.dk/d2l/home",
         width=850,
         height=720,
@@ -263,10 +300,11 @@ class SyncWorker(threading.Thread):
 
     def run(self):
         failed_items = []
+        scan_failures = []
         try:
-            self.q.put(("status", "Step 1/4: Authenticating session..."))
-            self.q.put(("log", ("[STEP 1] Validating session on DTU Inside...", "normal")))
-            session, err = get_authenticated_session()
+            self.q.put(("status", "Step 1/4: Loading saved session..."))
+            self.q.put(("log", ("[STEP 1] Preparing the saved DTU Learn session...", "normal")))
+            session, err = create_authenticated_session()
             if not session:
                 self.q.put(("auth_status", False))
                 self.q.put(("error", err))
@@ -277,20 +315,17 @@ class SyncWorker(threading.Thread):
                 self.q.put(("status", "Sync canceled."))
                 return
 
-            self.q.put(("auth_status", True))
-            self.q.put(("log", ("[INFO] Session active and validated.", "green")))
-
             self.q.put(("status", "Step 2/4: Fetching course list..."))
             self.q.put(("log", ("[STEP 2] Querying enrolled courses...", "normal")))
 
-            try:
-                url = f"{BASE_URL}/d2l/api/lp/{API_VERSIONS['lp']}/enrollments/myenrollments/?orgUnitTypeId=3"
-                resp = session.get(url, timeout=15)
-                resp.raise_for_status()
-                items = resp.json().get("Items", [])
-            except Exception as e:
-                self.q.put(("error", f"Failed to retrieve enrolled courses:\n{e}"))
+            items, err = get_enrolled_courses(session, timeout=15)
+            if err:
+                self.q.put(("auth_status", False))
+                self.q.put(("error", f"Failed to retrieve enrolled courses:\n{err}"))
                 return
+
+            self.q.put(("auth_status", True))
+            self.q.put(("log", ("[INFO] Session active and validated.", "green")))
 
             all_courses = [
                 {
@@ -328,9 +363,9 @@ class SyncWorker(threading.Thread):
                     c_dir = safe_join(self.target_dir, sanitize(folder_name))
                 except ValueError as e:
                     self.q.put(("log", (f"[SECURITY ERROR] {e}", "red")))
+                    scan_failures.append(f"{course['name']}: unsafe course path")
                     continue
 
-                os.makedirs(c_dir, exist_ok=True)
                 course_dirs[cid] = c_dir
 
                 m_file = os.path.join(c_dir, ".sync_manifest.json")
@@ -348,11 +383,16 @@ class SyncWorker(threading.Thread):
                 try:
                     toc_resp = session.get(toc_url, timeout=15)
                     if toc_resp.status_code != 200:
-                        self.q.put(("log", (f"  [WARN] Failed to load contents for {cname} (HTTP {toc_resp.status_code})", "orange")))
+                        failure = f"{cname}: HTTP {toc_resp.status_code}"
+                        scan_failures.append(failure)
+                        self.q.put(("log", (f"  [WARN] Failed to load contents for {failure}", "orange")))
                         continue
                     toc_data = toc_resp.json()
+                    if not isinstance(toc_data, dict) or not isinstance(toc_data.get("Modules", []), list):
+                        raise ValueError("Unexpected table-of-contents response format")
                 except Exception as e:
                     self.q.put(("log", (f"  [WARN] Error fetching table of contents: {e}", "red")))
+                    scan_failures.append(f"{cname}: {e}")
                     continue
 
                 to_dl, up_count = self.scan_modules(cid, course["name"], toc_data.get("Modules", []), c_dir, manifest, failed_items)
@@ -361,11 +401,23 @@ class SyncWorker(threading.Thread):
 
             total_pending = len(pending_downloads)
             self.q.put(("pending_count", total_pending))
-            self.q.put(("log", (f"[SCAN COMPLETE] Found {total_pending} item(s) to process; {already_up_to_date_count} already up-to-date.\n", "green")))
+            scan_tag = "orange" if scan_failures or failed_items else "green"
+            self.q.put(("log", (f"[SCAN COMPLETE] Found {total_pending} item(s) to process; {already_up_to_date_count} already up-to-date.\n", scan_tag)))
 
             if total_pending == 0:
-                self.q.put(("status", "All files already up to date."))
-                self.q.put(("done", f"All files are up to date! ({already_up_to_date_count} verified on disk)."))
+                if scan_failures or failed_items:
+                    summary_msg = "Scan incomplete:"
+                    if scan_failures:
+                        summary_msg += f" could not inspect {len(scan_failures)} course(s);"
+                    if failed_items:
+                        summary_msg += f" could not process {len(failed_items)} item(s);"
+                    summary_msg += f" {already_up_to_date_count} item(s) were verified where scanning succeeded."
+                    self.q.put(("status", "Scan incomplete."))
+                    self.q.put(("log", (f"[WARN] {summary_msg}", "orange")))
+                else:
+                    summary_msg = f"All files are up to date! ({already_up_to_date_count} verified on disk)."
+                    self.q.put(("status", "All files already up to date."))
+                self.q.put(("done", summary_msg))
                 if failed_items:
                     self.q.put(("show_failed_dialog", (failed_items, course_dirs)))
                 return
@@ -381,6 +433,7 @@ class SyncWorker(threading.Thread):
             self.q.put(("set_max_progress", total_pending))
 
             downloaded_count = 0
+            modified_course_ids = set()
 
             for idx, item in enumerate(pending_downloads, 1):
                 if self.cancel_event.is_set():
@@ -398,6 +451,21 @@ class SyncWorker(threading.Thread):
                 is_web_link = item.get("is_web_link", False)
                 is_fbf = item.get("is_fbf", False)
                 manifest = course_manifests[cid]
+
+                try:
+                    os.makedirs(os.path.dirname(planned_file), exist_ok=True)
+                except OSError as e:
+                    self.q.put(("log", (f"  [FAIL] Could not create folder for {filename}: {e}", "orange")))
+                    failed_items.append({
+                        "course_id": cid,
+                        "course_name": course_name,
+                        "topic_id": topic_id,
+                        "title": filename,
+                        "remote_mod": remote_mod,
+                        "reason": f"Could not create download folder: {e}",
+                        "color": "orange"
+                    })
+                    continue
 
                 action_label = "Updating" if item["exists"] else "Downloading"
                 self.q.put(("file_progress", idx))
@@ -423,6 +491,7 @@ class SyncWorker(threading.Thread):
                             "filename": os.path.basename(shortcut_path),
                             "size": os.path.getsize(shortcut_path),
                         }
+                        modified_course_ids.add(cid)
                         downloaded_count += 1
                         self.q.put(("chunk_progress", (100, 100, f"{format_size(os.path.getsize(shortcut_path))} - Saved")))
                         self.q.put(("file_counter_inc", None))
@@ -467,6 +536,7 @@ class SyncWorker(threading.Thread):
                             "filename": os.path.basename(html_path),
                             "size": os.path.getsize(html_path),
                         }
+                        modified_course_ids.add(cid)
                         downloaded_count += 1
                         self.q.put(("chunk_progress", (100, 100, f"{format_size(os.path.getsize(html_path))} - Saved")))
                         self.q.put(("file_counter_inc", None))
@@ -513,6 +583,7 @@ class SyncWorker(threading.Thread):
                                 "filename": real_name or filename,
                                 "size": os.path.getsize(final_saved_file),
                             }
+                            modified_course_ids.add(cid)
                             downloaded_count += 1
                             self.q.put(("file_counter_inc", None))
                             break
@@ -533,18 +604,18 @@ class SyncWorker(threading.Thread):
                         "color": "orange"
                     })
 
-            # Save manifests even on partial download
-            for cid, manifest in course_manifests.items():
-                if cid in course_dirs:
-                    m_path = os.path.join(course_dirs[cid], ".sync_manifest.json")
-                    with open(m_path, "w", encoding="utf-8") as f:
-                        json.dump(manifest, f, indent=2)
+            for cid in modified_course_ids:
+                m_path = os.path.join(course_dirs[cid], ".sync_manifest.json")
+                write_json_atomic(m_path, course_manifests[cid])
 
             if not self.cancel_event.is_set():
                 failures_count = len(failed_items)
                 summary_msg = f"Sync Finished! Downloaded: {downloaded_count} | Up-to-Date: {already_up_to_date_count} | Failures: {failures_count}."
-                self.q.put(("log", (f"\n[SUMMARY] {summary_msg}", "green" if failures_count == 0 else "orange")))
-                self.q.put(("status", "Sync completed."))
+                if scan_failures:
+                    summary_msg += f" Courses not scanned: {len(scan_failures)}."
+                has_warnings = failures_count > 0 or bool(scan_failures)
+                self.q.put(("log", (f"\n[SUMMARY] {summary_msg}", "orange" if has_warnings else "green")))
+                self.q.put(("status", "Sync completed with warnings." if has_warnings else "Sync completed."))
                 self.q.put(("done", summary_msg))
 
                 if failed_items:
@@ -570,8 +641,6 @@ class SyncWorker(threading.Thread):
             except ValueError as e:
                 self.q.put(("log", (f"  [SECURITY] Skipped module: {e}", "red")))
                 continue
-
-            os.makedirs(mod_path, exist_ok=True)
 
             for topic in mod.get("Topics", []):
                 try:
@@ -730,9 +799,7 @@ class SyncWorker(threading.Thread):
                 final_size = format_size(downloaded_bytes)
                 self.q.put(("chunk_progress", (100, 100, f"{final_size} / {final_size} (Done)")))
 
-            if os.path.exists(final_path):
-                os.remove(final_path)
-            os.rename(part_path, final_path)
+            os.replace(part_path, final_path)
             return True, final_path, os.path.basename(final_path)
 
         except Exception as e:
@@ -748,7 +815,7 @@ class SyncWorker(threading.Thread):
 class IgnoredItemsReviewDialog(tk.Toplevel):
     def __init__(self, parent, ignored_items):
         super().__init__(parent)
-        self.title("Sync-My-DTULearn v1.1.2 - Review Ignored Files")
+        self.title("Sync-My-DTULearn v1.1.3 - Review Ignored Files")
         self.geometry("720x460")
         self.minsize(580, 360)
         self.transient(parent)
@@ -854,10 +921,10 @@ class IgnoredItemsReviewDialog(tk.Toplevel):
 
         for m_path, updated_manifest in manifests_to_update.items():
             try:
-                with open(m_path, "w", encoding="utf-8") as f:
-                    json.dump(updated_manifest, f, indent=2)
-            except Exception:
-                pass
+                write_json_atomic(m_path, updated_manifest)
+            except OSError as e:
+                messagebox.showerror("Could Not Update Ignored Items", f"Failed to save {m_path}:\n{e}")
+                return
 
         if unignored_count > 0:
             messagebox.showinfo("Ignored List Updated", f"{unignored_count} item(s) un-ignored. They will download on your next sync.")
@@ -870,7 +937,7 @@ class IgnoredItemsReviewDialog(tk.Toplevel):
 class FailedItemsDialog(tk.Toplevel):
     def __init__(self, parent, failed_items, course_dirs):
         super().__init__(parent)
-        self.title("Sync-My-DTULearn v1.1.2 - Sync Issues Review")
+        self.title("Sync-My-DTULearn v1.1.3 - Sync Issues Review")
         self.geometry("720x460")
         self.minsize(580, 360)
         self.transient(parent)
@@ -969,7 +1036,7 @@ class FailedItemsDialog(tk.Toplevel):
 
         for cid, items in grouped_by_course.items():
             c_dir = self.course_dirs.get(cid)
-            if not c_dir or not os.path.exists(c_dir):
+            if not c_dir:
                 continue
 
             manifest_path = os.path.join(c_dir, ".sync_manifest.json")
@@ -989,8 +1056,7 @@ class FailedItemsDialog(tk.Toplevel):
                     "title": it["title"],
                 }
 
-            with open(manifest_path, "w", encoding="utf-8") as f:
-                json.dump(manifest, f, indent=2)
+            write_json_atomic(manifest_path, manifest)
 
         messagebox.showinfo("Ignored Updated", f"{ignored_count} item(s) will be ignored in future scans.")
         self.destroy()
@@ -1000,7 +1066,7 @@ class FailedItemsDialog(tk.Toplevel):
 class DTUSyncApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Sync-My-DTULearn v1.1.2")
+        self.title("Sync-My-DTULearn v1.1.3")
         self.geometry("780x760")
         self.minsize(680, 580)
 
@@ -1215,27 +1281,23 @@ class DTUSyncApp(tk.Tk):
         threading.Thread(target=self.check_auth_status_manual, daemon=True).start()
 
     def check_auth_status_manual(self):
-        session, _ = get_authenticated_session()
-        is_valid = session is not None
+        session, _ = create_authenticated_session()
+        items = None
+        if session:
+            items, _ = get_enrolled_courses(session, timeout=10)
+        is_valid = items is not None
         self.msg_queue.put(("auth_status", is_valid))
 
         if is_valid and not self.course_vars:
-            try:
-                url = f"{BASE_URL}/d2l/api/lp/{API_VERSIONS['lp']}/enrollments/myenrollments/?orgUnitTypeId=3"
-                resp = session.get(url, timeout=10)
-                if resp.status_code == 200:
-                    items = resp.json().get("Items", [])
-                    courses = [
-                        {
-                            "id": str(it.get("OrgUnit", {}).get("Id")),
-                            "name": it.get("OrgUnit", {}).get("Name"),
-                            "code": it.get("OrgUnit", {}).get("Code", ""),
-                        }
-                        for it in items
-                    ]
-                    self.msg_queue.put(("course_list", courses))
-            except Exception:
-                pass
+            courses = [
+                {
+                    "id": str(it.get("OrgUnit", {}).get("Id")),
+                    "name": it.get("OrgUnit", {}).get("Name"),
+                    "code": it.get("OrgUnit", {}).get("Code", ""),
+                }
+                for it in items
+            ]
+            self.msg_queue.put(("course_list", courses))
 
         self.msg_queue.put(("auth_check_finished", None))
 

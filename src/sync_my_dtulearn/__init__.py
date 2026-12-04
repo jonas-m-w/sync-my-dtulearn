@@ -1,0 +1,1 @@
+"""DTU Learn synchronization application."""

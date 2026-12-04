@@ -116,7 +116,7 @@ For developers or users who prefer running the Python scripts directly:
    ```
 4. Launch the application:
    ```bash
-   python src/sync-dtu_gui.py
+   python src/main.py
    ```
 
 ---

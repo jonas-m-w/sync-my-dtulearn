@@ -10,11 +10,18 @@ SERVICE = "Sync-My-DTULearn"
 ACCOUNT = "session"
 
 def save_session_cookies(cookies_dict):
-    keyring.set_password(SERVICE, ACCOUNT, json.dumps(cookies_dict))
+    try:
+        keyring.set_password(SERVICE, ACCOUNT, json.dumps(cookies_dict))
+    except Exception as e:
+        print(f"[SECURITY] Failed to write session: {e}")
+
 
 def load_session_cookies():
-    raw = keyring.get_password(SERVICE, ACCOUNT)
-    return json.loads(raw) if raw else None
+    try:
+        raw = keyring.get_password(SERVICE, ACCOUNT)
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
 
 def get_app_icon_path():
     raise NotImplementedError()

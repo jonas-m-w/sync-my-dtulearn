@@ -4,36 +4,17 @@ import sys
 import threading
 import json
 import time
+import keyring
 
-ENCRYPTED_SESSION_FILE = os.path.expanduser("~/.dtu_sync_session.json")
-
-
-def _dpapi_encrypt(data_bytes: bytes) -> bytes:
-    raise NotImplementedError()
-def _dpapi_decrypt(encrypted_bytes: bytes) -> bytes:
-    raise NotImplementedError()
+SERVICE = "Sync-My-DTULearn"
+ACCOUNT = "session"
 
 def save_session_cookies(cookies_dict):
-    try:
-        raw_json = json.dumps(cookies_dict).encode("utf-8")
-        # TODO encrypt
-        # encrypted = _dpapi_encrypt(raw_json)
-        with open(ENCRYPTED_SESSION_FILE, "wb") as f:
-            f.write(raw_json)
-    except Exception as e:
-        print(f"[SECURITY] Failed to write session: {e}")
+    keyring.set_password(SERVICE, ACCOUNT, json.dumps(cookies_dict))
 
 def load_session_cookies():
-    if not os.path.exists(ENCRYPTED_SESSION_FILE):
-        return None
-    try:
-        with open(ENCRYPTED_SESSION_FILE, "rb") as f:
-            # TODO decrypt
-            decrypted = f.read()
-        # decrypted = _dpapi_decrypt(encrypted)
-        return json.loads(decrypted.decode("utf-8"))
-    except Exception:
-        return None
+    raw = keyring.get_password(SERVICE, ACCOUNT)
+    return json.loads(raw) if raw else None
 
 def get_app_icon_path():
     raise NotImplementedError()
@@ -51,9 +32,8 @@ class MacOSPlatform:
     def save_session_cookies(self, cookies_dict):
         save_session_cookies(cookies_dict)
 
-    # TODO
     def set_window_icon(self, window, default=False):
-        pass    
+        pass    # TODO
 
     def write_web_link(self, path, url):
         raise NotImplementedError()
@@ -105,7 +85,7 @@ class MacOSPlatform:
                             window.destroy()
                             break
                 except Exception:
-                    raise NotImplementedError()
+                    pass
 
         threading.Thread(target=watcher, daemon=True).start()
         webview.start(private_mode=False)
